@@ -41,6 +41,9 @@ namespace SalaDeCine
         Task<List<Decoracion>> Traer();
         Task Guardar(Decoracion d);   // agrega, o reemplaza la que tenga el mismo Id
         Task Sacar(string id);
+        // La función en curso (propuestas y votos), como un solo texto. Si no se implementan, se pierde al reiniciar
+        Task<string?> TraerFuncion() => Task.FromResult<string?>(null);
+        Task GuardarFuncion(string texto) => Task.CompletedTask;
     }
 
     public class GuardarEnMemoria : IGuardarSala
@@ -73,6 +76,12 @@ namespace SalaDeCine
         public async Task<List<Decoracion>> Traer() => (await Leer()).Values.Select(d => d.Copia()).ToList();
         public async Task Guardar(Decoracion d) => await Escribir(new(await Leer()) { [d.Id] = d.Copia() });
         public async Task Sacar(string id) { var n = new Dictionary<string, Decoracion>(await Leer()); n.Remove(id); await Escribir(n); }
+        public async Task<string?> TraerFuncion() => File.Exists(ruta + ".funcion") ? await File.ReadAllTextAsync(ruta + ".funcion") : null;
+        public async Task GuardarFuncion(string texto)
+        {
+            await File.WriteAllTextAsync(ruta + ".funcion.nuevo", texto);
+            File.Move(ruta + ".funcion.nuevo", ruta + ".funcion", true);
+        }
     }
 
     // Personaje, color, sombrero y balde
@@ -157,6 +166,16 @@ namespace SalaDeCine
         static string Corto(string? s, int max) => new((s ?? "").Where(c => c is >= 'a' and <= 'z' or >= '0' and <= '9').Take(max).ToArray());
         static Apariencia Limpia(Apariencia? a) => new() { Personaje = Corto(a?.Personaje, 12), Color = Corto(a?.Color, 12), Sombrero = Corto(a?.Sombrero, 12), Balde = Corto(a?.Balde, 12) };
 
+        // Quién es: el usuario de la página si inició sesión y, si no, el secreto que guarda su navegador
+        string? Identidad(string? clave)
+        {
+            var u = Context.UserIdentifier;
+            var t = !string.IsNullOrEmpty(u) ? "u:" + u : clave is { Length: >= 16 and <= 80 } ? "c:" + clave : null;
+            if (t == null) return null;
+            using var sha = SHA256.Create();
+            return Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(t))).Substring(0, 32);
+        }
+
         Caminante? Caminando() { lock (Traba) return Caminantes.TryGetValue(Context.ConnectionId, out var c) ? c : null; }
 
         // Para no llenar el servidor: tantos pedidos cada tantos segundos por conexión
@@ -174,9 +193,9 @@ namespace SalaDeCine
         // Si el servidor tiene inicio de sesión y la conexión llega con usuario, vale el usuario
         public async Task<Mundo> Pasar(string? nombre, string? clave, Apariencia? ap)
         {
-            var usuario = Context.UserIdentifier;
-            var quien = !string.IsNullOrEmpty(usuario) ? "u:" + usuario : clave is { Length: >= 16 and <= 80 } ? "c:" + clave : null;
+            var quien = Identidad(clave);
             if (quien == null) return Mundo.Mal("Falta la clave.");
+            if (!await LeerFuncion()) return Mundo.Mal("No se pudo leer la función guardada.");
             await Turno.WaitAsync();
             try
             {
@@ -190,8 +209,7 @@ namespace SalaDeCine
                 }
             }
             finally { Turno.Release(); }
-            using var sha = SHA256.Create();
-            var yo = new Caminante { Id = Azar(8), Nombre = Nombre(nombre), Ap = Limpia(ap), Dueno = Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(quien))).Substring(0, 16) };
+            var yo = new Caminante { Id = Azar(8), Nombre = Nombre(nombre), Ap = Limpia(ap), Dueno = quien };
             await Groups.AddToGroupAsync(Context.ConnectionId, Grupo);
             Mundo r;
             var llena = false;

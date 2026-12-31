@@ -1,13 +1,16 @@
 // Función online de Sala de cine 3D: proponer, votar y ver los resultados. Va junto con Mundo.cs, sin paquetes extra.
 // Para sumarlo a un servidor ASP.NET Core que ya usa SignalR alcanza con copiar los dos archivos y agregar en Program.cs:
 //     app.MapHub<SalaDeCine.JuegoHub>("/juegoHub");
-// Hay una sola función a la vez y vive en memoria: si el servidor se reinicia, se arma otra. Todos tienen que estar en la misma instancia.
+// Hay una sola función a la vez y siempre está abierta: cada persona propone y vota cuando entra, y lo suyo queda aunque se vaya.
+// Se guarda con IGuardarSala (ver Mundo.cs). Todos tienen que estar en la misma instancia.
 #nullable enable
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.SignalR;
 
@@ -55,7 +58,6 @@ namespace SalaDeCine
     {
         [JsonPropertyName("error")] public string? Error { get; set; }
         [JsonPropertyName("pid")] public string? Pid { get; set; }
-        [JsonPropertyName("token")] public string? Token { get; set; }
         [JsonPropertyName("estado")] public Estado? Estado { get; set; }
         [JsonPropertyName("mias")] public List<Peli>? Mias { get; set; }
         public static Respuesta Mal(string e) => new() { Error = e };
@@ -63,12 +65,11 @@ namespace SalaDeCine
 
     public partial class JuegoHub : Hub
     {
-        const int MaxGente = 6, MaxPropuestas = 2, MaxNombre = 14;
+        const int MaxGente = 8, MaxPropuestas = 2, MaxNombre = 14;
         const string Letras = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // sin las que se confunden: I, L, O, 0 y 1
 
-        static readonly TimeSpan Espera = TimeSpan.FromSeconds(30), Abandono = TimeSpan.FromMinutes(2);
-        // Como hay una sola función, si quedó trabada en una de estas fases, quien llega arranca otra ronda
-        static readonly TimeSpan MaxResultados = TimeSpan.FromMinutes(3), MaxVotar = TimeSpan.FromMinutes(10);
+        // Espera: antes de darle su lugar a otra conexión con el mismo nombre. Abandono: cuándo se borra a quien pasó sin proponer nada
+        static readonly TimeSpan Espera = TimeSpan.FromSeconds(30), Abandono = TimeSpan.FromDays(1);
 
         class Persona
         {
@@ -83,9 +84,8 @@ namespace SalaDeCine
         class Sala
         {
             public string Codigo = "", Fase = "sala";
-            public DateTime Desde = DateTime.UtcNow; // cuándo empezó esta fase
             public int Ronda = 1;
-            public long Version;
+            public long Version = Ahora(); // siempre crece, también después de reiniciar
             public List<Persona> Gente = new();
             public List<(Peli Peli, string Pid)> Candidatas = new();
             public bool Cerrada;
@@ -106,20 +106,19 @@ namespace SalaDeCine
                 };
             }
 
-            public void Pasar(string fase) { Fase = fase; Desde = DateTime.UtcNow; }
-
             public void OtraRonda()
             {
-                Pasar("sala");
+                Fase = "sala";
                 Ronda++;
                 Candidatas = new();
-                Gente.RemoveAll(p => p.Fuera);
+                // Quien pasó, no participó y ya no está no cuenta como que falta. Si vuelve, se suma de nuevo
+                Gente.RemoveAll(p => p.Fuera || (p.Conexion == null && p.Voto == null && p.Propuestas.Count == 0));
                 foreach (var p in Gente) { p.Propuestas = new(); p.Voto = null; }
             }
 
             public void ContarSiEstan()
             {
-                if (Fase == "votar" && Gente.Any(p => p.Voto != null) && Gente.All(p => p.Voto != null || p.Fuera)) Pasar("resultados");
+                if (Fase == "votar" && Gente.Any(p => p.Voto != null) && Gente.All(p => p.Voto != null || p.Fuera)) Fase = "resultados";
             }
         }
 
@@ -135,8 +134,7 @@ namespace SalaDeCine
             return s.Substring(0, char.IsHighSurrogate(s[MaxNombre - 1]) ? MaxNombre - 1 : MaxNombre).Trim();
         }
 
-        // La única función. Si quedó abandonada se arma otra, y quien se fue hace rato deja libre su lugar
-        static Sala LaSala(string? token)
+        static Sala LaSala()
         {
             lock (Puerta)
             {
@@ -144,20 +142,92 @@ namespace SalaDeCine
                     lock (unica)
                     {
                         var ya = DateTime.UtcNow;
-                        bool SeFue(Persona p) => p.Conexion == null && p.Token != token && (p.Fuera || ya - p.Corte > Abandono);
-                        if (unica.Fase == "sala") unica.Gente.RemoveAll(SeFue);
-                        else if (unica.Gente.All(SeFue)) unica.Cerrada = true;
+                        if (unica.Fase == "sala") unica.Gente.RemoveAll(p => p.Conexion == null && p.Propuestas.Count == 0 && ya - p.Corte > Abandono);
                         if (!unica.Cerrada) return unica;
                     }
                 return unica = new Sala { Codigo = Azar(5) };
             }
         }
 
+        // Lo que se guarda para que la función siga después de reiniciar el servidor
+        class PersonaGuardada
+        {
+            public string Pid { get; set; } = "";
+            public string Token { get; set; } = "";
+            public string Nombre { get; set; } = "";
+            public bool Fuera { get; set; }
+            public DateTime Corte { get; set; }
+            public List<Peli> Propuestas { get; set; } = new();
+            public int[]? Voto { get; set; }
+        }
+
+        class FuncionGuardada
+        {
+            public string Codigo { get; set; } = "";
+            public string Fase { get; set; } = "sala";
+            public int Ronda { get; set; } = 1;
+            public List<PersonaGuardada> Gente { get; set; } = new();
+            public List<Peli> Pelis { get; set; } = new();
+            public List<string> Duenos { get; set; } = new();
+        }
+
+        static readonly SemaphoreSlim TurnoFuncion = new(1, 1);
+        static bool funcionLeida;
+        static string guardada = "";
+
+        async Task<bool> LeerFuncion()
+        {
+            if (funcionLeida) return true;
+            await TurnoFuncion.WaitAsync();
+            try
+            {
+                if (funcionLeida) return true;
+                var g = await guardado.TraerFuncion() is { Length: > 0 } t ? JsonSerializer.Deserialize<FuncionGuardada>(t) : null;
+                if (g != null)
+                    lock (Puerta) unica = new Sala
+                    {
+                        Codigo = g.Codigo, Fase = g.Fase, Ronda = g.Ronda, Candidatas = g.Pelis.Zip(g.Duenos, (p, d) => (p, d)).ToList(),
+                        Gente = g.Gente.Select(p => new Persona { Pid = p.Pid, Token = p.Token, Nombre = p.Nombre, Fuera = p.Fuera, Corte = p.Corte, Propuestas = p.Propuestas, Voto = p.Voto }).ToList()
+                    };
+                return funcionLeida = true;
+            }
+            catch (Exception e) { Console.Error.WriteLine("Sala de cine: no se pudo leer la función. " + e); return false; }
+            finally { TurnoFuncion.Release(); }
+        }
+
+        // Si falla, la función sigue en memoria y se vuelve a intentar con el próximo cambio
+        async Task GuardarFuncion(Sala s)
+        {
+            await TurnoFuncion.WaitAsync();
+            try
+            {
+                string t;
+                lock (s)
+                {
+                    if (s.Cerrada) return;
+                    t = JsonSerializer.Serialize(new FuncionGuardada
+                    {
+                        Codigo = s.Codigo, Fase = s.Fase, Ronda = s.Ronda, Pelis = s.Candidatas.Select(c => c.Peli).ToList(), Duenos = s.Candidatas.Select(c => c.Pid).ToList(),
+                        Gente = s.Gente.Select(p => new PersonaGuardada { Pid = p.Pid, Token = p.Token, Nombre = p.Nombre, Fuera = p.Fuera, Corte = p.Corte, Propuestas = p.Propuestas, Voto = p.Voto }).ToList()
+                    });
+                }
+                if (t == guardada) return;
+                await guardado.GuardarFuncion(t);
+                guardada = t;
+            }
+            catch (Exception e) { Console.Error.WriteLine("Sala de cine: no se pudo guardar la función. " + e); }
+            finally { TurnoFuncion.Release(); }
+        }
+
         // Dónde está sentada esta conexión
         (Sala? sala, string pid) Donde() => (Context.Items.TryGetValue("sala", out var s) ? s as Sala : null, Context.Items.TryGetValue("pid", out var p) ? p as string ?? "" : "");
 
         // A quienes están en la función, y a toda la sala compartida para el tablero del hall
-        Task Avisar(Sala s, Estado e) => Task.WhenAll(Clients.Group("juego-" + s.Codigo).SendAsync("Estado", e), Clients.Group(Grupo).SendAsync("Funcion", e));
+        async Task Avisar(Sala s, Estado e)
+        {
+            await Task.WhenAll(Clients.Group("juego-" + s.Codigo).SendAsync("Estado", e), Clients.Group(Grupo).SendAsync("Funcion", e));
+            await GuardarFuncion(s);
+        }
 
         static Estado? FuncionDeHoy()
         {
@@ -186,32 +256,41 @@ namespace SalaDeCine
             return new Respuesta { Estado = e };
         }
 
-        // Con token se vuelve al mismo lugar después de un corte o de recargar la página
+        // token: el secreto de cada navegador. Con él se vuelve al mismo lugar después de un corte o de recargar la página
         public async Task<Respuesta> Entrar(string? nombre, string? token)
         {
             if (Donde().sala != null) return Respuesta.Mal("Ya estás en la función.");
-            var s = LaSala(token);
+            var quien = Identidad(token);
+            if (quien == null) return Respuesta.Mal("Falta la clave.");
+            if (!await LeerFuncion()) return Respuesta.Mal("No se pudo leer la función guardada. Probá en un rato.");
+            var s = LaSala();
             Persona? yo;
             string? vieja = null;
             lock (s)
             {
                 if (s.Cerrada) return Respuesta.Mal("La función se cerró recién. Probá de nuevo.");
-                yo = string.IsNullOrEmpty(token) ? null : s.Gente.FirstOrDefault(p => p.Token == token && !p.Fuera);
+                var n = Nombre(nombre);
+                yo = s.Gente.FirstOrDefault(p => p.Token == quien);
+                if (yo != null)
+                {
+                    yo.Fuera = false;
+                    if (n != "" && !s.Gente.Any(p => p != yo && string.Equals(p.Nombre, n, StringComparison.OrdinalIgnoreCase))) yo.Nombre = n; // se cambió el nombre
+                }
                 if (yo == null)
                 {
-                    var n = Nombre(nombre);
-                    if (n == "") return Respuesta.Mal(string.IsNullOrEmpty(token) ? "Falta tu nombre." : "Ya no tenés lugar en la función.");
+                    if (n == "") return Respuesta.Mal("Falta tu nombre.");
                     var igual = s.Gente.FirstOrDefault(p => !p.Fuera && string.Equals(p.Nombre, n, StringComparison.OrdinalIgnoreCase));
-                    if (igual != null && igual.Conexion != null) return Respuesta.Mal("Ya hay alguien con ese nombre.");
+                    // Con usuarios de la página nadie puede tomar el lugar de otra persona escribiendo su nombre
+                    if (igual != null && (igual.Conexion != null || !string.IsNullOrEmpty(Context.UserIdentifier))) return Respuesta.Mal("Ya hay alguien con ese nombre.");
                     // Cerró la página y volvió con el mismo nombre. Se espera un rato para no sacarle el lugar a quien tuvo un corte corto
                     if (igual != null && DateTime.UtcNow - igual.Corte < Espera) return Respuesta.Mal("Esa persona se desconectó recién. Probá en medio minuto.");
-                    if (igual != null) { yo = igual; yo.Token = Guid.NewGuid().ToString("N"); }
+                    if (igual != null) { yo = igual; yo.Token = quien; }
                     else
                     {
-                        if (s.Fase != "sala" && DateTime.UtcNow - s.Desde > (s.Fase == "votar" ? MaxVotar : MaxResultados)) s.OtraRonda();
-                        if (s.Fase != "sala") return Respuesta.Mal(s.Fase == "votar" ? "Están votando. Entrá en la próxima." : "Están viendo los resultados. Probá en unos minutos.");
+                        // Si no hay lugar, sale quien hace más que no aparece y no tiene nada en juego
+                        if (s.Gente.Count >= MaxGente && s.Gente.Where(p => p.Conexion == null && p.Voto == null && p.Propuestas.Count == 0).OrderBy(p => p.Corte).FirstOrDefault() is { } libre) s.Gente.Remove(libre);
                         if (s.Gente.Count >= MaxGente) return Respuesta.Mal($"La función está llena: entran {MaxGente}.");
-                        yo = new Persona { Pid = Azar(8), Token = Guid.NewGuid().ToString("N"), Nombre = n };
+                        yo = new Persona { Pid = Azar(8), Token = quien, Nombre = n };
                         s.Gente.Add(yo);
                     }
                 }
@@ -230,7 +309,7 @@ namespace SalaDeCine
             Respuesta? r = null;
             lock (s)
             {
-                if (yo.Conexion == Context.ConnectionId && s.Gente.Contains(yo)) r = new Respuesta { Pid = yo.Pid, Token = yo.Token, Mias = yo.Propuestas.ToList(), Estado = s.Ver() };
+                if (yo.Conexion == Context.ConnectionId && s.Gente.Contains(yo)) r = new Respuesta { Pid = yo.Pid, Mias = yo.Propuestas.ToList(), Estado = s.Ver() };
             }
             if (r == null)
             {
@@ -263,17 +342,17 @@ namespace SalaDeCine
             return new Respuesta { Mias = mias, Error = repetida ? "Esa ya la propuso otra persona." : null };
         }
 
+        // Lo puede pedir cualquiera: si falta alguien, el juego lo avisa antes
         public Task<Respuesta> Empezar() => Cambiar((s, yo) =>
         {
-            if (s.Organiza != yo) return "Empieza quien organiza.";
             if (s.Fase != "sala") return "Ya se está votando.";
-            if (s.Gente.Count(p => p.Conexion != null) < 2) return "Tienen que ser al menos dos.";
+            if (s.Gente.Count < 2) return "Tienen que ser al menos dos.";
             var l = s.Gente.SelectMany(p => p.Propuestas.Select(q => (q, p.Pid))).ToList();
             if (l.Count < 2) return "Elijan al menos dos pelis.";
             for (var i = l.Count - 1; i > 0; i--) { var j = RandomNumberGenerator.GetInt32(i + 1); (l[i], l[j]) = (l[j], l[i]); }
             s.Candidatas = l;
             foreach (var p in s.Gente) p.Voto = null;
-            s.Pasar("votar");
+            s.Fase = "votar";
             return null;
         });
 
@@ -290,10 +369,9 @@ namespace SalaDeCine
 
         public Task<Respuesta> ContarYa() => Cambiar((s, yo) =>
         {
-            if (s.Organiza != yo) return "Eso lo decide quien organiza.";
             if (s.Fase != "votar") return "Esa votación ya cerró.";
-            if (s.Gente.All(p => p.Voto == null)) return "Todavía no votó nadie.";
-            s.Pasar("resultados");
+            if (yo.Voto == null) return "Primero mandá tu voto.";
+            s.Fase = "resultados";
             return null;
         });
 
