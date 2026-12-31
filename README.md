@@ -26,6 +26,9 @@ Después, abrir http://localhost:5080. Para probar el modo online, abrirlo en do
   - "Función online": las salas, del lado del juego.
   - `TIENDA` y `PUNTOS`: qué se desbloquea, cuánto cuesta y cómo se suma. Los puntos se guardan en el navegador; todos pasan por `sumarPuntos()`.
   - `CUERPOS` y `SOMBREROS`: las piezas de cada personaje.
+  - `VC` y `muebles`: el videoclub. Arma un mueble por género y el local se alarga solo si se suman pelis.
+  - `cargarTodo()`: la pantalla de carga, que baja los pósters antes de dejar entrar.
+  - `mezclarPosters()`: el botón del hall que cambia los seis pósters.
 - `juego/sinopsis.json`: las sinopsis, por id de película.
 - `servidor/JuegoHub.cs`: las salas online, con SignalR. Viven en memoria, sin base de datos.
 - `servidor/prueba/`: servidor para probar en una compu. No se instala.
