@@ -2,6 +2,8 @@
 
 Juego en primera persona para elegir qué película ver. Se camina por un cine, se proponen películas y se votan en la sala: en solitario, en grupo pasándose el aparato, u online con hasta 6 personas.
 
+Se puede jugar en primera o tercera persona (tecla V), saltar (espacio) y canjear puntos por personajes, colores, sombreros y baldes en la Boletería. Las apariencias son solo estéticas: no cambian los votos.
+
 Está pensado para sumarse a [Noche de Cine](https://noche-de-cine.vercel.app). Los pasos para instalarlo están en [PARA-WEBY.md](PARA-WEBY.md).
 
 ## Probarlo
@@ -22,6 +24,8 @@ Después, abrir http://localhost:5080. Para probar el modo online, abrirlo en do
   - `HISTORIAL` y `PENDIENTES`: las listas de películas.
   - `arrancar()`: la escena 3D, el catálogo, la votación y los controles.
   - "Función online": las salas, del lado del juego.
+  - `TIENDA` y `PUNTOS`: qué se desbloquea, cuánto cuesta y cómo se suma. Los puntos se guardan en el navegador; todos pasan por `sumarPuntos()`.
+  - `CUERPOS` y `SOMBREROS`: las piezas de cada personaje.
 - `juego/sinopsis.json`: las sinopsis, por id de película.
 - `servidor/JuegoHub.cs`: las salas online, con SignalR. Viven en memoria, sin base de datos.
 - `servidor/prueba/`: servidor para probar en una compu. No se instala.
